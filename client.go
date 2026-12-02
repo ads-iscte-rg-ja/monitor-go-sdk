@@ -119,6 +119,7 @@ type Client struct {
 	lease       time.Duration
 	queueLimit  int
 	onError     func(error)
+	clock       clock
 	crash       *crashOutput // nil: disabled, or owned by another Client
 
 	// mu serializes the calls to the agent, so records arrive in order, and
@@ -146,7 +147,11 @@ type Client struct {
 // meanwhile. Open one Client per process and Close it on a clean exit,
 // including on SIGTERM.
 func Open(ctx context.Context, cfg Config) (*Client, error) {
-	c, err := newClient(cfg)
+	return open(ctx, cfg, systemClock{})
+}
+
+func open(ctx context.Context, cfg Config, clk clock) (*Client, error) {
+	c, err := newClient(cfg, clk)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +175,7 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 	return c, nil
 }
 
-func newClient(cfg Config) (*Client, error) {
+func newClient(cfg Config, clk clock) (*Client, error) {
 	app, environment := strings.TrimSpace(cfg.App), strings.TrimSpace(cfg.Environment)
 	if app == "" || environment == "" || !utf8.ValidString(app) || !utf8.ValidString(environment) {
 		return nil, fmt.Errorf("%w: application and environment are required, in UTF-8", ErrInvalidConfig)
@@ -209,7 +214,7 @@ func newClient(cfg Config) (*Client, error) {
 	}
 	return &Client{
 		conn: conn, api: agentv1.NewAgentServiceClient(conn), app: app, environment: environment, lease: lease,
-		queueLimit: limit, onError: cfg.OnError,
+		queueLimit: limit, onError: cfg.OnError, clock: clk,
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
 	}, nil
 }
@@ -219,7 +224,7 @@ func newClient(cfg Config) (*Client, error) {
 // and will be delivered in order when the agent returns. An error wrapping
 // ErrInvalidRecord means it can never be delivered.
 func (c *Client) Log(ctx context.Context, level, message string, details ...ErrorDetails) error {
-	p, err := newPending(level, message, details, time.Now())
+	p, err := newPending(level, message, details, c.clock.Now())
 	if err != nil {
 		return err
 	}
