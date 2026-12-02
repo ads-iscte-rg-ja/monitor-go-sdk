@@ -201,7 +201,7 @@ func newClient(cfg Config) (*Client, error) {
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(agentv1.MaxMessageBytes)),
 		// The agent is local: reconnect within seconds after it restarts.
 		grpc.WithConnectParams(grpc.ConnectParams{
-			Backoff:           backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 2 * time.Second},
+			Backoff:           backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: time.Second},
 			MinConnectTimeout: time.Second,
 		}))
 	if err != nil {

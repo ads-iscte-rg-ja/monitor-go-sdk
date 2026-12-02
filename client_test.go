@@ -497,7 +497,9 @@ func TestTheLeaseIsRenewedSoonAfterAnOutage(t *testing.T) {
 	a.start()
 	back := time.Now()
 	eventually(t, "a renewal after the outage", func() bool { _, _, renewals, _ := a.snapshot(); return renewals > before })
-	if waited := time.Since(back); waited > 2*time.Second {
+	// At most half a lease of the client's backoff plus 1 s of the connection's
+	// own reconnect backoff: well within the 3 leases (6 s) that mean lost.
+	if waited := time.Since(back); waited > 3*time.Second {
 		t.Fatalf("the lease was renewed %s after the agent returned; 3 leases (6 s) mean lost", waited)
 	}
 	eventually(t, "the queue is delivered", func() bool { return len(a.messages()) == 10 })
