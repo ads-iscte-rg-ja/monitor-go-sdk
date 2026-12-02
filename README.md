@@ -16,10 +16,10 @@ Module: `github.com/ads-iscte-rg-ja/monitor-go-sdk` · Package: `monitorsdk`
    group. An application in a container mounts the socket's directory, and the
    agent's crash output directory at the same path, to report crashes.
 
-Released versions are tags (`v0.1.0` onwards; the latest is `v0.3.0`):
+Released versions are tags (`v0.1.0` onwards; the latest is `v0.3.1`):
 
 ```sh
-go get github.com/ads-iscte-rg-ja/monitor-go-sdk@v0.3.0
+go get github.com/ads-iscte-rg-ja/monitor-go-sdk@v0.3.1
 ```
 
 For local work across all repositories, `monitor-platform/scripts/go-work.sh`
