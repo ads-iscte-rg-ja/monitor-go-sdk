@@ -40,9 +40,12 @@ func config(a *fakeAgent) monitorsdk.Config {
 	return monitorsdk.Config{AgentSocket: a.socket, App: "app", Environment: "prod"}
 }
 
-func open(t *testing.T, cfg monitorsdk.Config) *monitorsdk.Client {
+// open opens a client whose background work follows a fake clock, which only
+// moves when the test fires a timer (TE3).
+func open(t *testing.T, cfg monitorsdk.Config) (*monitorsdk.Client, *fakeClock) {
 	t.Helper()
-	client, err := monitorsdk.Open(context.Background(), cfg)
+	clk := newFakeClock()
+	client, err := monitorsdk.OpenWithClock(context.Background(), cfg, clk)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -51,12 +54,12 @@ func open(t *testing.T, cfg monitorsdk.Config) *monitorsdk.Client {
 		defer cancel()
 		_ = client.Close(ctx)
 	})
-	return client
+	return client, clk
 }
 
 func TestOpenRegistersTheProcess(t *testing.T) {
 	a := newFakeAgent(t).start()
-	open(t, monitorsdk.Config{AgentSocket: a.socket, App: " app ", Environment: " prod ", LeasePeriod: 30 * time.Second})
+	_, _ = open(t, monitorsdk.Config{AgentSocket: a.socket, App: " app ", Environment: " prod ", LeasePeriod: 30 * time.Second})
 
 	if len(a.registrations) != 1 {
 		t.Fatalf("want 1 registration, got %d", len(a.registrations))
@@ -119,12 +122,12 @@ func TestOpenRejectsInvalidConfig(t *testing.T) {
 		t.Fatalf("want ErrInvalidConfig with the agent's reason, got %v", err)
 	}
 	a.set(func(a *fakeAgent) { a.rejectRegister = false })
-	open(t, config(a)) // the refused Opens released the crash output
+	_, _ = open(t, config(a)) // the refused Opens released the crash output
 }
 
 func TestLogDeliversInOrderWithGrowingSequences(t *testing.T) {
 	a := newFakeAgent(t).start()
-	client := open(t, config(a))
+	client, clk := open(t, config(a))
 	ctx := context.Background()
 	stack, created := "main.go:12", time.Date(2026, 11, 19, 10, 30, 0, 0, time.UTC)
 
@@ -132,7 +135,6 @@ func TestLogDeliversInOrderWithGrowingSequences(t *testing.T) {
 		monitorsdk.ErrorDetails{StackTrace: &stack, Metadata: json.RawMessage(`{"disk":"/"}`), CreatedAt: created}); err != nil {
 		t.Fatal(err)
 	}
-	before := time.Now()
 	for _, message := range []string{"second", "third"} {
 		if err := client.Log(ctx, monitorsdk.LevelError, message); err != nil {
 			t.Fatal(err)
@@ -152,7 +154,7 @@ func TestLogDeliversInOrderWithGrowingSequences(t *testing.T) {
 			t.Fatalf("record %d: instance %d sequence %d", i, log.instance, log.sequence)
 		}
 	}
-	if at := logs[1].request.GetCreatedAt().AsTime(); at.Before(before.Add(-time.Second)) || at.After(time.Now()) {
+	if at := logs[1].request.GetCreatedAt().AsTime(); !at.Equal(clk.Now()) {
 		t.Fatalf("a zero CreatedAt must be the time of Log, got %v", at)
 	}
 	if stats := client.Stats(); stats != (monitorsdk.Stats{}) {
@@ -162,7 +164,7 @@ func TestLogDeliversInOrderWithGrowingSequences(t *testing.T) {
 
 func TestLogRefusesRecordsThatCanNeverBeDelivered(t *testing.T) {
 	a := newFakeAgent(t).start()
-	client := open(t, config(a))
+	client, _ := open(t, config(a))
 	ctx := context.Background()
 	badStack := "frame \xff"
 	for _, test := range []struct {
@@ -203,7 +205,7 @@ func TestRecordsWaitInOrderWhileTheAgentIsDown(t *testing.T) {
 	var reported errorLog
 	cfg := config(a)
 	cfg.OnError = reported.add
-	client := open(t, cfg)
+	client, clk := open(t, cfg)
 	ctx := context.Background()
 	created := time.Now().Add(-time.Minute).UTC().Truncate(time.Millisecond)
 
@@ -220,7 +222,7 @@ func TestRecordsWaitInOrderWhileTheAgentIsDown(t *testing.T) {
 		t.Fatalf("want 3 queued, got %+v", stats)
 	}
 	a.start()
-	eventually(t, "the queue is delivered", func() bool { return len(a.messages()) == 3 })
+	until(t, clk, a, "the queue is delivered", func() bool { return len(a.messages()) == 3 })
 	if got := a.messages(); !slices.Equal(got, []string{"early 0", "early 1", "early 2"}) {
 		t.Fatalf("order lost: %v", got)
 	}
@@ -240,7 +242,7 @@ func TestRecordsWaitInOrderWhileTheAgentIsDown(t *testing.T) {
 	if err := client.Log(ctx, monitorsdk.LevelInfo, "after"); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "every record is delivered once", func() bool { return len(a.messages()) == 7 })
+	until(t, clk, a, "every record is delivered once", func() bool { return len(a.messages()) == 7 })
 	want := []string{"early 0", "early 1", "early 2", "during 0", "during 1", "during 2", "after"}
 	if got := a.messages(); !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -258,7 +260,7 @@ func errorsText(l *errorLog) string {
 
 func TestAResendAfterALostAnswerIsStoredOnce(t *testing.T) {
 	a := newFakeAgent(t).start()
-	client := open(t, config(a))
+	client, clk := open(t, config(a))
 	a.set(func(a *fakeAgent) { a.loseAnswers = 1 }) // stored, but the client never hears it
 	if err := client.Log(context.Background(), monitorsdk.LevelError, "once"); err != nil {
 		t.Fatal(err)
@@ -266,7 +268,7 @@ func TestAResendAfterALostAnswerIsStoredOnce(t *testing.T) {
 	if err := client.Log(context.Background(), monitorsdk.LevelError, "next"); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the queue is delivered", func() bool { return client.Stats().Queued == 0 && len(a.messages()) == 2 })
+	until(t, clk, a, "the queue is delivered", func() bool { return client.Stats().Queued == 0 && len(a.messages()) == 2 })
 	_, logs, _, _ := a.snapshot()
 	if logs[0].sequence != 1 || logs[1].sequence != 2 || !slices.Equal(a.messages(), []string{"once", "next"}) {
 		t.Fatalf("the resend must reuse its sequence and be stored once: %+v", logs)
@@ -275,17 +277,16 @@ func TestAResendAfterALostAnswerIsStoredOnce(t *testing.T) {
 
 func TestAnAgentThatForgotTheInstanceGetsANewOne(t *testing.T) {
 	a := newFakeAgent(t).start()
-	client := open(t, config(a))
+	client, clk := open(t, config(a))
 	if err := client.Log(context.Background(), monitorsdk.LevelError, "first"); err != nil {
 		t.Fatal(err)
 	}
 	// The agent's buffer was replaced: the instance is unknown.
-	a.set(func(a *fakeAgent) { a.forget = true })
-	go func() { time.Sleep(200 * time.Millisecond); a.set(func(a *fakeAgent) { a.forget = false }) }()
+	a.set(func(a *fakeAgent) { a.forgetCalls = 1 })
 	if err := client.Log(context.Background(), monitorsdk.LevelError, "second"); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the record reaches a new instance", func() bool { return len(a.messages()) == 2 })
+	until(t, clk, a, "the record reaches a new instance", func() bool { return len(a.messages()) == 2 })
 	registrations, logs, _, _ := a.snapshot()
 	if registrations < 2 || logs[1].instance == 1 || logs[1].sequence != 1 {
 		t.Fatalf("want a new instance whose sequences start at 1: registrations=%d %+v", registrations, logs[1])
@@ -297,7 +298,7 @@ func TestAFullQueueDropsTheLeastSevereFirst(t *testing.T) {
 	var reported errorLog
 	cfg := config(a)
 	cfg.QueueLimit, cfg.OnError = 3, reported.add
-	client := open(t, cfg)
+	client, clk := open(t, cfg)
 	ctx := context.Background()
 	for _, level := range []string{"INFO", "WARN", "ERROR"} {
 		if err := client.Log(ctx, level, level); err != nil {
@@ -317,7 +318,7 @@ func TestAFullQueueDropsTheLeastSevereFirst(t *testing.T) {
 		t.Fatalf("stats %+v; drops reported: %v", stats, reported.has(monitorsdk.ErrQueueFull))
 	}
 	a.start()
-	eventually(t, "the queue is delivered", func() bool { return len(a.messages()) == 3 })
+	until(t, clk, a, "the queue is delivered", func() bool { return len(a.messages()) == 3 })
 	if got := a.messages(); !slices.Equal(got, []string{"ERROR", "PANIC", "late WARN"}) {
 		t.Fatalf("got %v", got)
 	}
@@ -327,13 +328,15 @@ func TestTheLeaseIsRenewed(t *testing.T) {
 	a := newFakeAgent(t).start()
 	cfg := config(a)
 	cfg.LeasePeriod = time.Second
-	open(t, cfg)
-	eventually(t, "two renewals", func() bool { _, _, renewals, _ := a.snapshot(); return renewals >= 2 })
+	_, clk := open(t, cfg)
+	until(t, clk, a, "two renewals", func() bool { _, _, renewals, _ := a.snapshot(); return renewals >= 2 })
+	if renewed := clk.Now().Sub(newFakeClock().Now()); renewed < 2*time.Second {
+		t.Fatalf("a lease of 1 s is renewed once per second, not earlier: 2 renewals after %s", renewed)
+	}
 
 	// An agent that lost the instance makes the client register again.
-	a.set(func(a *fakeAgent) { a.forget = true })
-	eventually(t, "a new registration", func() bool { registrations, _, _, _ := a.snapshot(); return registrations >= 2 })
-	a.set(func(a *fakeAgent) { a.forget = false })
+	a.set(func(a *fakeAgent) { a.forgetCalls = 1 })
+	until(t, clk, a, "a new registration", func() bool { registrations, _, _, _ := a.snapshot(); return registrations >= 2 })
 }
 
 func TestCloseDeliversTheQueueAndEndsTheInstance(t *testing.T) {
@@ -362,7 +365,7 @@ func TestCloseDeliversTheQueueAndEndsTheInstance(t *testing.T) {
 	if err := client.Close(context.Background()); err != nil {
 		t.Fatalf("a second Close repeats the first result: %v", err)
 	}
-	open(t, config(a)) // the crash output was released
+	_, _ = open(t, config(a)) // the crash output was released
 }
 
 func TestCloseReportsWhatItCouldNotDeliver(t *testing.T) {
@@ -387,7 +390,7 @@ func TestCloseReportsWhatItCouldNotDeliver(t *testing.T) {
 
 func TestConcurrentLogsAreAllDeliveredOnce(t *testing.T) {
 	a := newFakeAgent(t).start()
-	client := open(t, config(a))
+	client, _ := open(t, config(a))
 	var wg sync.WaitGroup
 	for i := range 50 {
 		wg.Add(1)
@@ -412,20 +415,20 @@ func TestConcurrentLogsAreAllDeliveredOnce(t *testing.T) {
 
 func TestOnlyOneClientOwnsTheCrashOutput(t *testing.T) {
 	a := newFakeAgent(t).start()
-	first := open(t, config(a))
+	first, _ := open(t, config(a))
 	if _, err := monitorsdk.Open(context.Background(), config(a)); !errors.Is(err, monitorsdk.ErrInvalidConfig) || !strings.Contains(err.Error(), "crash output") {
 		t.Fatalf("a second owner of the crash output must be refused, got %v", err)
 	}
 	cfg := config(a)
 	cfg.DisableCrashOutput = true
-	open(t, cfg)
+	_, _ = open(t, cfg)
 	if r := a.registrations[len(a.registrations)-1]; r.GetCrashOutput() {
 		t.Fatal("a client without crash output must not ask for a file")
 	}
 	if err := first.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	open(t, config(a))
+	_, _ = open(t, config(a))
 }
 
 // crashHelperEnv makes the test binary act as an application that dies
@@ -479,28 +482,30 @@ func TestDeathsLeaveTheCrashOutput(t *testing.T) {
 	}
 }
 
-// After an outage longer than the backoff, the lease is renewed within half a
-// lease of the agent's return, however many records waited meanwhile.
-func TestTheLeaseIsRenewedSoonAfterAnOutage(t *testing.T) {
+// During an outage the client retries every 0.5 s, backing off to at most half
+// a lease, however many records wake it meanwhile: once the agent returns, the
+// lease is renewed long before three leases count it as lost.
+func TestRetriesNeverWaitMoreThanHalfALease(t *testing.T) {
 	a := newFakeAgent(t).start()
 	cfg := config(a)
 	cfg.LeasePeriod = 2 * time.Second
-	client := open(t, cfg)
+	client, clk := open(t, cfg)
 	a.stop()
+	since := clk.created()
 	for i := range 10 {
 		if err := client.Log(context.Background(), monitorsdk.LevelError, "queued "+strconv.Itoa(i)); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(300 * time.Millisecond) // an outage of 3 s, longer than the lease
+		clk.fireNext() // the outage goes on: the retry fails and backs off
+	}
+	if longest := clk.longest(since); longest > time.Second {
+		t.Fatalf("a retry waited %s; with a 2 s lease it must not exceed 1 s", longest)
 	}
 	_, _, before, _ := a.snapshot()
 	a.start()
-	back := time.Now()
-	eventually(t, "a renewal after the outage", func() bool { _, _, renewals, _ := a.snapshot(); return renewals > before })
-	// At most half a lease of the client's backoff plus 1 s of the connection's
-	// own reconnect backoff: well within the 3 leases (6 s) that mean lost.
-	if waited := time.Since(back); waited > 3*time.Second {
-		t.Fatalf("the lease was renewed %s after the agent returned; 3 leases (6 s) mean lost", waited)
+	until(t, clk, a, "a renewal after the outage", func() bool { _, _, renewals, _ := a.snapshot(); return renewals > before })
+	if longest := clk.longest(since); longest > time.Second {
+		t.Fatalf("a retry waited %s after the outage", longest)
 	}
-	eventually(t, "the queue is delivered", func() bool { return len(a.messages()) == 10 })
+	until(t, clk, a, "the queue is delivered", func() bool { return len(a.messages()) == 10 })
 }

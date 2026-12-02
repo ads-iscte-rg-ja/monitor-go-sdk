@@ -37,7 +37,10 @@ type fakeAgent struct {
 	rejectRegister bool
 	rejectMessage  string // a Log with this message is INVALID_ARGUMENT
 	loseAnswers    int    // store the next n logs, then answer UNAVAILABLE
-	forget         bool   // answer NOT_FOUND for every known instance
+	forgetCalls    int    // answer NOT_FOUND to the next n calls on a known instance
+	// changed is closed on every call the agent answers, then replaced: the
+	// tests wait on it instead of sleeping.
+	changed chan struct{}
 }
 
 type stored struct {
@@ -49,7 +52,7 @@ func newFakeAgent(t *testing.T) *fakeAgent {
 	t.Helper()
 	dir := t.TempDir()
 	a := &fakeAgent{t: t, socket: filepath.Join(dir, "agent.sock"), crashDir: filepath.Join(dir, "crash"),
-		last: map[int64]int64{}, closed: map[int64]bool{}}
+		last: map[int64]int64{}, closed: map[int64]bool{}, changed: make(chan struct{})}
 	if err := os.MkdirAll(a.crashDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +95,7 @@ func (a *fakeAgent) set(change func(*fakeAgent)) {
 func (a *fakeAgent) Register(_ context.Context, req *agentv1.RegisterRequest) (*agentv1.RegisterResponse, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	defer a.notifyLocked()
 	if a.rejectRegister {
 		return nil, status.Error(codes.InvalidArgument, "application exceeds 200 bytes")
 	}
@@ -107,12 +111,29 @@ func (a *fakeAgent) Register(_ context.Context, req *agentv1.RegisterRequest) (*
 
 func (a *fakeAgent) known(id int64) bool {
 	_, ok := a.last[id]
-	return ok && !a.closed[id] && !a.forget
+	if ok && a.forgetCalls > 0 {
+		a.forgetCalls--
+		return false
+	}
+	return ok && !a.closed[id]
+}
+
+// notifyLocked wakes every test waiting for a change; a.mu is held.
+func (a *fakeAgent) notifyLocked() {
+	close(a.changed)
+	a.changed = make(chan struct{})
+}
+
+func (a *fakeAgent) changes() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.changed
 }
 
 func (a *fakeAgent) Renew(_ context.Context, req *agentv1.RenewRequest) (*agentv1.RenewResponse, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	defer a.notifyLocked()
 	if !a.known(req.GetInstanceId()) {
 		return nil, status.Error(codes.NotFound, "unknown instance")
 	}
@@ -123,6 +144,7 @@ func (a *fakeAgent) Renew(_ context.Context, req *agentv1.RenewRequest) (*agentv
 func (a *fakeAgent) Close(_ context.Context, req *agentv1.CloseRequest) (*agentv1.CloseResponse, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	defer a.notifyLocked()
 	if !a.known(req.GetInstanceId()) {
 		return nil, status.Error(codes.NotFound, "unknown instance")
 	}
@@ -133,6 +155,7 @@ func (a *fakeAgent) Close(_ context.Context, req *agentv1.CloseRequest) (*agentv
 func (a *fakeAgent) Log(_ context.Context, req *agentv1.LogRequest) (*agentv1.LogResponse, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	defer a.notifyLocked()
 	id := req.GetInstanceId()
 	if !a.known(id) {
 		return nil, status.Error(codes.NotFound, "unknown instance")
@@ -173,14 +196,23 @@ func (a *fakeAgent) snapshot() (int, []stored, int, map[int64]bool) {
 	return len(a.registrations), append([]stored(nil), a.stored...), a.renewals, closedCopy
 }
 
-// eventually waits for cond, for at most 10 s.
-func eventually(t *testing.T, what string, cond func() bool) {
+// until waits for cond, for at most 10 s. Between checks it fires the client's
+// next timer (moving its fake time) and waits for the agent to answer a call:
+// nothing sleeps. A short real timeout covers what neither clock drives, such
+// as gRPC reconnecting to an agent that has just started.
+func until(t *testing.T, clk *fakeClock, a *fakeAgent, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.After(10 * time.Second)
 	for !cond() {
-		if time.Now().After(deadline) {
+		changed := a.changes()
+		if clk != nil {
+			clk.fireNext()
+		}
+		select {
+		case <-changed:
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
 			t.Fatalf("%s: did not happen in 10 s", what)
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }

@@ -61,7 +61,7 @@ func (c *Client) register(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.instanceID, c.sequence, c.lastRenewal = resp.GetInstanceId(), 0, time.Now()
+	c.instanceID, c.sequence, c.lastRenewal = resp.GetInstanceId(), 0, c.clock.Now()
 	for _, p := range c.queue {
 		p.sequence = 0
 	}
@@ -114,7 +114,7 @@ func (c *Client) flush(ctx context.Context) error {
 // renew extends the lease when it is due. An agent that no longer knows the
 // instance (its buffer was replaced) gets a new one.
 func (c *Client) renew(ctx context.Context) error {
-	if c.instanceID == 0 || time.Since(c.lastRenewal) < c.lease {
+	if c.instanceID == 0 || c.clock.Now().Sub(c.lastRenewal) < c.lease {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
@@ -122,7 +122,7 @@ func (c *Client) renew(ctx context.Context) error {
 	_, err := c.api.Renew(ctx, &agentv1.RenewRequest{InstanceId: c.instanceID})
 	switch kind(err) {
 	case delivered:
-		c.lastRenewal = time.Now()
+		c.lastRenewal = c.clock.Now()
 	case unknownInstance:
 		c.instanceID = 0
 		return c.register(ctx)
@@ -148,7 +148,7 @@ func (c *Client) run() {
 		default:
 			wait = retry
 		}
-		timer := time.NewTimer(wait)
+		timer := c.clock.NewTimer(wait)
 		select {
 		case <-c.stop:
 			timer.Stop()
@@ -156,7 +156,7 @@ func (c *Client) run() {
 		case <-c.wake:
 			timer.Stop()
 			retried = false
-		case <-timer.C:
+		case <-timer.C():
 			retried = true
 		}
 	}
@@ -184,7 +184,7 @@ func (c *Client) step() time.Duration {
 		}
 		return 0
 	}
-	return max(time.Until(c.lastRenewal.Add(c.lease)), time.Millisecond)
+	return max(c.lastRenewal.Add(c.lease).Sub(c.clock.Now()), time.Millisecond)
 }
 
 func (c *Client) callOptions() []grpc.CallOption {
