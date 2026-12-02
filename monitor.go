@@ -1,23 +1,29 @@
-// Package monitorsdk opens a remote-initialized SQLite buffer and records errors.
-// Collection, HTTP delivery, retries, and housekeeping belong to monitor-remote.
+// Package monitorsdk lets an application report its errors, and its deaths, to
+// the Monitor through the agent on its host (monitor-remote).
+//
+// Open returns a Client bound to one application and environment. Client.Log
+// records an error; Client.Close is the clean exit. Collection, delivery to
+// central, retries and housekeeping belong to monitor-remote. How the SDK
+// reaches remote (today, the SQLite buffer that remote prepares) is not part
+// of the API (ADR-0025).
 package monitorsdk
 
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
 
+	// Registers the "sqlite3" driver used to open remote's buffer.
 	_ "github.com/mattn/go-sqlite3"
 )
 
-// ConnectDB opens an existing buffer without creating tables or running migrations.
-// The remote agent (or its initialization command) must prepare it first.
-func ConnectDB(path string) (*sql.DB, error) {
+// openBuffer opens an existing buffer without creating tables or running
+// migrations. monitor-remote (or its initialization command) prepares it.
+func openBuffer(path string) (*sql.DB, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("SQLite path is required")
 	}
@@ -41,12 +47,12 @@ func ConnectDB(path string) (*sql.DB, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("open prepared monitor database: %w", err)
 	}
 	for _, table := range []struct{ name, column string }{{"error_logs", "id"}, {"delivery_status", "record_id"}} {
 		if err := requireIntegerColumn(ctx, db, table.name, table.column); err != nil {
-			db.Close()
+			_ = db.Close()
 			return nil, err
 		}
 	}
@@ -67,7 +73,8 @@ func requireIntegerColumn(ctx context.Context, db *sql.DB, table, column string)
 		if err := rows.Scan(&index, &name, &kind, &notNull, &defaultValue, &primaryKey); err != nil {
 			return err
 		}
-		if name == column && strings.EqualFold(kind, "INTEGER") && (table != "error_logs" || primaryKey == 1) {
+		// Record IDs (error_logs.id, app_instances.id) must be the primary key.
+		if name == column && strings.EqualFold(kind, "INTEGER") && (column != "id" || primaryKey == 1) {
 			return nil
 		}
 	}
@@ -77,50 +84,16 @@ func requireIntegerColumn(ctx context.Context, db *sql.DB, table, column string)
 	return fmt.Errorf("monitor database is not initialized with the current remote schema (%s.%s must be INTEGER)", table, column)
 }
 
-// ErrorDetails supplies optional diagnostics and the original event timestamp.
-type ErrorDetails struct {
-	StackTrace *string
-	Metadata   json.RawMessage
-	CreatedAt  time.Time
-}
-
-// LogError atomically writes the error and its pending-delivery entry. It does
-// not contact remote/central, hold credentials, or start background workers.
-func LogError(ctx context.Context, db *sql.DB, app, environment, level, message string, details ...ErrorDetails) (int64, error) {
-	if db == nil {
-		return 0, fmt.Errorf("database is required")
-	}
-	if len(details) > 1 {
-		return 0, fmt.Errorf("supply at most one ErrorDetails value")
-	}
-	app, environment = strings.TrimSpace(app), strings.TrimSpace(environment)
-	level = strings.ToUpper(strings.TrimSpace(level))
-	if app == "" || environment == "" || strings.TrimSpace(message) == "" {
-		return 0, fmt.Errorf("application, environment, and message are required")
-	}
-	if !validLevel(level) {
-		return 0, fmt.Errorf("invalid log level")
-	}
-	var options ErrorDetails
-	if len(details) == 1 {
-		options = details[0]
-	}
-	if len(options.Metadata) == 0 {
-		options.Metadata = json.RawMessage(`{}`)
-	}
-	if !json.Valid(options.Metadata) {
-		return 0, fmt.Errorf("metadata must be valid JSON")
-	}
-	now := time.Now().UTC()
-	if options.CreatedAt.IsZero() {
-		options.CreatedAt = now
-	}
+// writeRecord atomically writes the error and its pending-delivery entry and
+// returns the record's source ID.
+func writeRecord(ctx context.Context, db *sql.DB, r record) (int64, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO error_logs(app_name,environment,level,message,stack_trace,metadata,created_at) VALUES(?,?,?,?,?,?,?)`, app, environment, level, message, options.StackTrace, string(options.Metadata), options.CreatedAt.UTC().Format(time.RFC3339Nano))
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	result, err := tx.ExecContext(ctx, `INSERT INTO error_logs(app_name,environment,level,message,stack_trace,metadata,created_at) VALUES(?,?,?,?,?,?,?)`,
+		r.app, r.environment, r.level, r.message, r.stackTrace, string(r.metadata), timestamp(r.createdAt))
 	if err != nil {
 		return 0, err
 	}
@@ -128,8 +101,29 @@ func LogError(ctx context.Context, db *sql.DB, app, environment, level, message 
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_status(record_type,record_id,queued_at) VALUES('error_log',?,?)`, id, now.Format(time.RFC3339Nano)); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO delivery_status(record_type,record_id,queued_at) VALUES('error_log',?,?)`, id, timestamp(time.Now())); err != nil {
 		return 0, err
 	}
 	return id, tx.Commit()
+}
+
+// ConnectDB opens an existing buffer prepared by monitor-remote.
+//
+// Deprecated: use Open, which hides the buffer behind a Client and also
+// reports the application's deaths. ConnectDB will be removed in v0.4.0.
+func ConnectDB(path string) (*sql.DB, error) { return openBuffer(path) }
+
+// LogError atomically writes the error and its pending-delivery entry,
+// returning the source ID. It applies the same checks as Client.Log.
+//
+// Deprecated: use Client.Log. LogError will be removed in v0.4.0.
+func LogError(ctx context.Context, db *sql.DB, app, environment, level, message string, details ...ErrorDetails) (int64, error) {
+	if db == nil {
+		return 0, fmt.Errorf("database is required")
+	}
+	r, err := newRecord(app, environment, level, message, details, time.Now().UTC())
+	if err != nil {
+		return 0, err
+	}
+	return writeRecord(ctx, db, r)
 }

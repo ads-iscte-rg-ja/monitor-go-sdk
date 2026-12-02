@@ -1,6 +1,6 @@
 package monitorsdk
 
-// Log levels accepted by LogError, the only list in the SDK (ADR-0015). The
+// Log levels accepted by Client.Log, the only list in the SDK (ADR-0015). The
 // remote's buffer schema checks the same values; TestLevelsMatchTheBufferSchema
 // fails if the two diverge.
 const (

@@ -1,9 +1,12 @@
 package monitorsdk_test
 
 import (
+	"maps"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -28,5 +31,25 @@ func TestLevelsMatchTheBufferSchema(t *testing.T) {
 	got, want := slices.Sorted(slices.Values(monitorsdk.Levels)), slices.Sorted(slices.Values(checked))
 	if !slices.Equal(got, want) {
 		t.Fatalf("SDK levels %v, buffer schema %v", got, want)
+	}
+}
+
+// The SDK refuses what remote would quarantine (ADR-0015): its limits are the
+// constants of monitor-remote's validation package, read from the source.
+func TestLimitsMatchTheRemote(t *testing.T) {
+	source, err := os.ReadFile(filepath.Join("..", "monitor-remote", "internal", "validation", "limits.go"))
+	if err != nil {
+		t.Fatalf("read remote limits (monitor-remote must be cloned next to this repo): %v", err)
+	}
+	remote := map[string]int{}
+	for _, m := range regexp.MustCompile(`(?m)^\s*(Max\w+)\s*=\s*(\d+)\s*$`).FindAllStringSubmatch(string(source), -1) {
+		value, err := strconv.Atoi(m[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote[m[1]] = value
+	}
+	if !maps.Equal(remote, monitorsdk.Limits) {
+		t.Fatalf("SDK limits %v, remote limits %v", monitorsdk.Limits, remote)
 	}
 }
