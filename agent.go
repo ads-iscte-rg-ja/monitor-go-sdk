@@ -28,7 +28,7 @@ type outcome int
 
 const (
 	delivered       outcome = iota // done
-	invalidCall                    // INVALID_ARGUMENT: never retry
+	invalidCall                    // INVALID_ARGUMENT, RESOURCE_EXHAUSTED: never retry
 	unknownInstance                // NOT_FOUND: register again
 	unavailable                    // anything else: keep and retry
 )
@@ -38,7 +38,9 @@ func kind(err error) outcome {
 		return delivered
 	}
 	switch status.Code(err) {
-	case codes.InvalidArgument:
+	// RESOURCE_EXHAUSTED is a message over agentv1.MaxMessageBytes, refused by
+	// gRPC on either side: no retry can send it (agent.proto).
+	case codes.InvalidArgument, codes.ResourceExhausted:
 		return invalidCall
 	case codes.NotFound:
 		return unknownInstance

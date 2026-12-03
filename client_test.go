@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -197,6 +198,34 @@ func TestLogRefusesRecordsThatCanNeverBeDelivered(t *testing.T) {
 	}
 	if got := a.messages(); len(got) != 0 {
 		t.Fatalf("refused records must not be stored: %v", got)
+	}
+}
+
+// A record gRPC cannot carry used to be queued, blocking every record behind
+// it, PANICs included, for the life of the process: Log refuses it at once.
+// No agent is needed, since nothing is sent.
+func TestLogRefusesARecordTheTransportCannotCarry(t *testing.T) {
+	ctx := context.Background()
+	client, err := monitorsdk.Open(ctx, monitorsdk.Config{AgentSocket: filepath.Join(t.TempDir(), "no-agent.sock"),
+		App: "app", Environment: "prod", DisableCrashOutput: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		_ = client.Close(closeCtx)
+	})
+	big := strings.Repeat("s", agentv1.MaxMessageBytes)
+	if err := client.Log(ctx, "PANIC", "boom", monitorsdk.ErrorDetails{StackTrace: &big}); !errors.Is(err, monitorsdk.ErrInvalidRecord) {
+		t.Fatalf("want ErrInvalidRecord, got %.200v", err)
+	}
+	// Under the limit the agent judges the record: while it is down, it waits.
+	if err := client.Log(ctx, "PANIC", "boom"); err != nil {
+		t.Fatal(err)
+	}
+	if stats := client.Stats(); stats != (monitorsdk.Stats{Queued: 1}) {
+		t.Fatalf("only the record that can be sent waits: %+v", stats)
 	}
 }
 
