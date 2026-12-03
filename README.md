@@ -16,10 +16,10 @@ Module: `github.com/ads-iscte-rg-ja/monitor-go-sdk` · Package: `monitorsdk`
    group. An application in a container mounts the socket's directory, and the
    agent's crash output directory at the same path, to report crashes.
 
-Released versions are tags (`v0.1.0` onwards; the latest is `v0.3.1`):
+Released versions are tags (`v0.1.0` onwards; the latest is `v0.3.2`):
 
 ```sh
-go get github.com/ads-iscte-rg-ja/monitor-go-sdk@v0.3.1
+go get github.com/ads-iscte-rg-ja/monitor-go-sdk@v0.3.2
 ```
 
 For local work across all repositories, `monitor-platform/scripts/go-work.sh`
@@ -108,8 +108,9 @@ as `monitorsdk.LevelInfo` … `monitorsdk.LevelPanic` and, in order of severity,
 The agent is the only judge of a record (ADR-0026): application and environment
 up to 200 and 100 bytes, a message up to 16 KiB, a stack trace up to 64 KiB,
 metadata as a JSON object up to 32 KiB, an event time not in the future. The SDK
-itself refuses only what cannot be sent: an unknown level or text that is not
-UTF-8.
+itself refuses only what cannot be sent: an unknown level, text that is not
+UTF-8, or a record over 256 KiB once encoded (`agentv1.MaxMessageBytes`, more
+than any record within the agent's limits).
 
 ## When the agent is unavailable
 

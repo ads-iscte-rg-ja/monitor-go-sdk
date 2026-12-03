@@ -1,14 +1,20 @@
 package monitorsdk
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	agentv1 "github.com/ads-iscte-rg-ja/monitor-api/gen/go/monitor/agent/v1"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// requestHeadroom is what send adds to a record's request: instance_id and
+// sequence, each at most a one-byte tag and a ten-byte varint.
+const requestHeadroom = 2 * (1 + binary.MaxVarintLen64)
 
 // pending is a record not yet acknowledged by the agent. Its sequence is given
 // on the first attempt and kept on every resend, so the agent stores it once.
@@ -18,9 +24,10 @@ type pending struct {
 	request  *agentv1.LogRequest
 }
 
-// newPending checks only what the transport needs (a known level, UTF-8 text:
-// protobuf cannot carry anything else). The agent applies every other rule and
-// answers at once, so the SDK keeps no copy of them (ADR-0026).
+// newPending checks only what the transport needs (a known level, UTF-8 text,
+// a request within agentv1.MaxMessageBytes: gRPC cannot carry anything else).
+// The agent applies every other rule and answers at once, so the SDK keeps no
+// copy of them (ADR-0026).
 func newPending(level, message string, details []ErrorDetails, now time.Time) (*pending, error) {
 	if len(details) > 1 {
 		return nil, fmt.Errorf("supply at most one ErrorDetails value")
@@ -40,10 +47,16 @@ func newPending(level, message string, details []ErrorDetails, now time.Time) (*
 	if createdAt.IsZero() {
 		createdAt = now // the event time, even if the record waits in the queue
 	}
-	return &pending{severity: severity, request: &agentv1.LogRequest{
+	request := &agentv1.LogRequest{
 		Level: severity, Message: message, StackTrace: d.StackTrace, MetadataJson: string(d.Metadata),
 		CreatedAt: timestamppb.New(createdAt),
-	}}, nil
+	}
+	// Queued, a record gRPC refuses to send would block every record behind it.
+	if size := proto.Size(request) + requestHeadroom; size > agentv1.MaxMessageBytes {
+		return nil, fmt.Errorf("%w: the record takes %d bytes, more than the %d the agent accepts",
+			ErrInvalidRecord, size, agentv1.MaxMessageBytes)
+	}
+	return &pending{severity: severity, request: request}, nil
 }
 
 // enqueue keeps p while the agent is unavailable. With the queue full, the

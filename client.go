@@ -29,7 +29,7 @@ import (
 // each instance so the operator knows which applications to update.
 const (
 	Name    = "go"
-	Version = "0.3.1"
+	Version = "0.3.2"
 )
 
 const (
