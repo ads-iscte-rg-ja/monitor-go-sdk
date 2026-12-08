@@ -20,6 +20,6 @@ jobs:
       # Sem repositórios irmãos: o SDK só conhece o contrato do agente (monitor-api, ADR-0026),
       # e os testes usam um agente falso. A conformidade com o remote real prova-se em
       # monitor-platform/conformance.
-      # false durante a medição de baseline (iteração 0); true depois.
+      # false: o lint e o quality gate do Sonar só reportam; true: bloqueiam o PR (TE1).
       lint-blocking: false
     secrets: inherit
